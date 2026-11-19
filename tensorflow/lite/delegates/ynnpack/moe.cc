@@ -15,14 +15,17 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/ynnpack/moe.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "ynnpack/composites/composites.h"  // from @XNNPACK
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
+#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "tensorflow/lite/builtin_ops.h"
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
@@ -121,26 +124,131 @@ struct WeightValues {
 enum WeightKind { kGate = 0, kUp = 1, kDown = 2 };
 constexpr int kNumWeights = 3;
 
+enum class MoeActivation {
+  kGeluTanh,
+  kGelu,
+  kSilu,
+};
+
+struct MoeSoftcaps {
+  float gate = 0.0f;
+  float up = 0.0f;
+};
+
+flexbuffers::Map GetMoeFlexBufferMap(const TfLiteRegistration* registration,
+                                     const TfLiteNode* node) {
+  if (registration == nullptr || node == nullptr) {
+    return flexbuffers::Map::EmptyMap();
+  }
+  if (registration->builtin_code == kTfLiteBuiltinStablehloComposite &&
+      node->builtin_data != nullptr) {
+    const auto* composite_params =
+        static_cast<const TfLiteStablehloCompositeParams*>(node->builtin_data);
+    if (composite_params->attributes != nullptr &&
+        composite_params->attributes_size > 0) {
+      return flexbuffers::GetRoot(composite_params->attributes,
+                                  composite_params->attributes_size)
+          .AsMap();
+    }
+  } else if (registration->builtin_code == kTfLiteBuiltinCustom &&
+             node->custom_initial_data != nullptr &&
+             node->custom_initial_data_size > 0) {
+    return flexbuffers::GetRoot(
+               reinterpret_cast<const uint8_t*>(node->custom_initial_data),
+               node->custom_initial_data_size)
+        .AsMap();
+  }
+  return flexbuffers::Map::EmptyMap();
+}
+
+bool ParseMoeActivation(const flexbuffers::Map& map, bool is_custom_op,
+                        MoeActivation* activation) {
+  if (map["activation"].IsNull()) {
+    *activation =
+        is_custom_op ? MoeActivation::kGelu : MoeActivation::kGeluTanh;
+    return true;
+  }
+  const std::string act = map["activation"].AsString().str();
+  if (act == "gelu_tanh") {
+    *activation = MoeActivation::kGeluTanh;
+    return true;
+  }
+  if (act == "gelu") {
+    *activation = MoeActivation::kGelu;
+    return true;
+  }
+  if (act == "silu" || act == "swish") {
+    *activation = MoeActivation::kSilu;
+    return true;
+  }
+  return false;
+}
+
+bool ParseMoeSoftcaps(const flexbuffers::Map& map, MoeActivation activation,
+                      MoeSoftcaps* softcaps) {
+  softcaps->gate = 0.0f;
+  softcaps->up = 0.0f;
+  const flexbuffers::Reference gate_ref = map["gate_softcap"];
+  if (!gate_ref.IsNull()) {
+    if (!gate_ref.IsNumeric()) return false;
+    softcaps->gate = gate_ref.AsFloat();
+  }
+  const flexbuffers::Reference up_ref = map["up_softcap"];
+  if (!up_ref.IsNull()) {
+    if (!up_ref.IsNumeric()) return false;
+    softcaps->up = up_ref.AsFloat();
+  }
+  if (!std::isfinite(softcaps->gate) || softcaps->gate < 0.0f ||
+      !std::isfinite(softcaps->up) || softcaps->up < 0.0f) {
+    return false;
+  }
+  if ((softcaps->gate > 0.0f || softcaps->up > 0.0f) &&
+      activation != MoeActivation::kSilu) {
+    return false;
+  }
+  return true;
+}
+
 // Whether the weight tensor `w` is supported when the op carries an explicit
 // per-expert weight scale tensor (`scale_tensor_index >= 0`). With explicit
 // scales, the lowering ignores the quantization of `w`, which then may also be
-// a multi-axis quantization that restates the explicit scales, per output
-// channel and expert.
-bool IsExplicitScaleWeightSupported(TfLiteContext* context,
-                                    const TfLiteTensor& w,
-                                    int scale_tensor_index) {
+// a multi-axis or blockwise quantization that restates the explicit scales, per
+// output channel and expert (or blockwise along the input axis).
+bool IsExplicitScaleWeightSupported(
+    TfLiteContext* context, const TfLiteTensor& w, int scale_tensor_index,
+    const TfLiteYNNPackDelegateOptions& options) {
+  if (w.quantization.type == kTfLiteBlockwiseQuantization ||
+      w.quantization.type == kTfLiteBlockwiseQuantizationV2) {
+    if (scale_tensor_index < 0) {
+      return false;
+    }
+    MatMulWeightQuantization weight_quant;
+    if (GetMatMulWeightQuantization(context, w, /*k_axis=*/3, /*n_axis=*/0,
+                                    options.enable_blockwise_quantization,
+                                    &weight_quant) != kTfLiteOk) {
+      return false;
+    }
+    return weight_quant.scale_tensor_index == scale_tensor_index &&
+           weight_quant.zp_tensor_index == -1;
+  }
   if (w.quantization.type != kTfLiteMultiAxisQuantization) {
     return IsTensorSupported(w, /*allow_per_channel=*/true);
   }
   const auto* params =
       static_cast<const TfLiteMultiAxisQuantization*>(w.quantization.params);
   if (scale_tensor_index < 0 || params == nullptr ||
-      params->scales != scale_tensor_index || params->blocksize != 0 ||
+      params->scales != scale_tensor_index || params->blocksize < 0 ||
       params->quantized_dimensions == nullptr ||
       params->quantized_dimensions->size != 2 ||
       params->quantized_dimensions->data[0] != 0 ||
       params->quantized_dimensions->data[1] != 1) {
     return false;
+  }
+  if (params->blocksize > 0) {
+    if (!options.enable_blockwise_quantization || w.dims == nullptr ||
+        w.dims->size != 4 || w.dims->data[3] % params->blocksize != 0) {
+      return false;
+    }
   }
   int resolved_zp_idx = -1;
   if (ResolveZeroPointTensorIndex(context, w, params->scales,
@@ -155,15 +263,21 @@ bool IsExplicitScaleWeightSupported(TfLiteContext* context,
 }  // namespace
 
 bool IsMoe(const TfLiteRegistration* registration, const TfLiteNode* node) {
-  if (registration == nullptr || node == nullptr ||
-      registration->builtin_code != kTfLiteBuiltinStablehloComposite ||
-      node->builtin_data == nullptr) {
+  if (registration == nullptr || node == nullptr) {
     return false;
   }
-  const auto* composite_params =
-      static_cast<const TfLiteStablehloCompositeParams*>(node->builtin_data);
-  return composite_params->name != nullptr &&
-         strcmp(composite_params->name, "odml.moe_experts") == 0;
+  if (registration->builtin_code == kTfLiteBuiltinStablehloComposite &&
+      node->builtin_data != nullptr) {
+    const auto* composite_params =
+        static_cast<const TfLiteStablehloCompositeParams*>(node->builtin_data);
+    return composite_params->name != nullptr &&
+           strcmp(composite_params->name, "odml.moe_experts") == 0;
+  }
+  if (registration->builtin_code == kTfLiteBuiltinCustom &&
+      registration->custom_name != nullptr) {
+    return strcmp(registration->custom_name, "moe") == 0;
+  }
+  return false;
 }
 
 TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
@@ -174,6 +288,18 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
   TF_LITE_ENSURE(context, node->inputs->size == kNumInputsWithoutWeightScales ||
                               node->inputs->size == kNumInputsWithWeightScales);
   TF_LITE_ENSURE_EQ(context, node->outputs->size, 1);
+
+  const flexbuffers::Map attr_map = GetMoeFlexBufferMap(registration, node);
+  MoeActivation activation = MoeActivation::kGeluTanh;
+  TF_LITE_ENSURE(
+      context, ParseMoeActivation(
+                   attr_map, registration->builtin_code == kTfLiteBuiltinCustom,
+                   &activation));
+  MoeSoftcaps softcaps;
+  TF_LITE_ENSURE(context, ParseMoeSoftcaps(attr_map, activation, &softcaps));
+  if (!attr_map["renormalized_top_weights"].IsNull()) {
+    TF_LITE_ENSURE(context, attr_map["renormalized_top_weights"].AsBool());
+  }
 
   for (int i = 0; i < node->inputs->size; ++i) {
     const int idx = node->inputs->data[i];
@@ -231,7 +357,7 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
 
     if (has_weight_scales) {
       TF_LITE_ENSURE(context, IsExplicitScaleWeightSupported(
-                                  context, *w, scale_tensor_index));
+                                  context, *w, scale_tensor_index, options));
     } else if (IsQuantizedWeightType(w->type)) {
       TF_LITE_ENSURE(context, IsQuantized(*w));
       MatMulWeightQuantization weight_quant;
@@ -293,7 +419,33 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
                         weights[i]->dims->data[0]);
       TF_LITE_ENSURE_EQ(context, weight_scale.dims->data[1], num_experts);
       TF_LITE_ENSURE_EQ(context, weight_scale.dims->data[2], 1);
-      TF_LITE_ENSURE_EQ(context, weight_scale.dims->data[3], 1);
+      const int num_blocks = weight_scale.dims->data[3];
+      TF_LITE_ENSURE(context, num_blocks > 0);
+      TF_LITE_ENSURE_EQ(context, weights[i]->dims->data[3] % num_blocks, 0);
+      if (num_blocks > 1) {
+        TF_LITE_ENSURE(context, options.enable_blockwise_quantization);
+      }
+      if (weights[i]->quantization.type == kTfLiteMultiAxisQuantization) {
+        const auto* ma_params = static_cast<const TfLiteMultiAxisQuantization*>(
+            weights[i]->quantization.params);
+        if (ma_params->blocksize > 0) {
+          TF_LITE_ENSURE_EQ(context, num_blocks,
+                            weights[i]->dims->data[3] / ma_params->blocksize);
+        }
+      } else if (weights[i]->quantization.type ==
+                     kTfLiteBlockwiseQuantization ||
+                 weights[i]->quantization.type ==
+                     kTfLiteBlockwiseQuantizationV2) {
+        MatMulWeightQuantization weight_quant;
+        TF_LITE_ENSURE_STATUS(GetMatMulWeightQuantization(
+            context, *weights[i], /*k_axis=*/3, /*n_axis=*/0,
+            options.enable_blockwise_quantization, &weight_quant));
+        const int expected_blocks =
+            weight_quant.block_size > 0
+                ? weights[i]->dims->data[3] / weight_quant.block_size
+                : 1;
+        TF_LITE_ENSURE_EQ(context, num_blocks, expected_blocks);
+      }
     }
   }
 
@@ -319,6 +471,40 @@ TfLiteStatus IsMoeSupported(const TfLiteRegistration* registration,
                     tokens.dims->data[1]);
   TF_LITE_ENSURE_EQ(context, output.dims->data[0], tokens.dims->data[0]);
   TF_LITE_ENSURE_EQ(context, output.dims->data[1], tokens.dims->data[1]);
+
+  if (registration->builtin_code == kTfLiteBuiltinCustom) {
+    TF_LITE_ENSURE(context, node->custom_initial_data != nullptr &&
+                                node->custom_initial_data_size > 0);
+    for (const char* key : {"num_experts", "num_active_experts", "model_dim",
+                            "hidden_dim", "weight_type"}) {
+      TF_LITE_ENSURE(context, !attr_map[key].IsNull());
+    }
+    const int attr_num_experts = attr_map["num_experts"].AsInt32();
+    const int attr_num_active_experts =
+        attr_map["num_active_experts"].AsInt32();
+    const int attr_model_dim = attr_map["model_dim"].AsInt32();
+    const int attr_hidden_dim = attr_map["hidden_dim"].AsInt32();
+    TF_LITE_ENSURE_EQ(context, attr_num_experts, num_experts);
+    TF_LITE_ENSURE_EQ(context, attr_num_active_experts,
+                      expert_indices.dims->data[2]);
+    TF_LITE_ENSURE(context, attr_num_active_experts <= attr_num_experts);
+    TF_LITE_ENSURE_EQ(context, attr_model_dim, d_in);
+    TF_LITE_ENSURE_EQ(context, attr_hidden_dim, d_mid);
+
+    const std::string weight_type = attr_map["weight_type"].AsString().str();
+    if (weight_type == "fp32") {
+      TF_LITE_ENSURE(context,
+                     !has_weight_scales && gate_weights.type == kTfLiteFloat32);
+    } else if (weight_type == "int8") {
+      TF_LITE_ENSURE(context,
+                     has_weight_scales && gate_weights.type == kTfLiteInt8);
+    } else if (weight_type == "int4") {
+      TF_LITE_ENSURE(context,
+                     has_weight_scales && gate_weights.type == kTfLiteInt4);
+    } else {
+      return kTfLiteError;
+    }
+  }
 
   // Sub-byte weights pack several values into one byte along the innermost
   // dimension. `IsTensorSupported` checks that for the layout the weights
@@ -402,11 +588,21 @@ TfLiteStatus DefineMoeNode(TfLiteContext* context, ynn_subgraph_t subgraph,
     for (WeightValues& w : weights) {
       const TfLiteTensor& tensor = context->tensors[w.tensor_index];
       if (has_weight_scales) {
+        const TfLiteTensor& weight_scale =
+            context->tensors[w.scale_tensor_index];
         const uint32_t weight_scale_val = GetOrCreateValueId(
             context, subgraph, tensor_to_value_id, w.scale_tensor_index);
-        const int32_t perm_2d[] = {1, 0};
-        TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
-            subgraph, 2, perm_2d, weight_scale_val, &w.scale_id, 0));
+        if (weight_scale.dims->data[3] > 1) {
+          w.is_blockwise = true;
+          w.block_size = tensor.dims->data[3] / weight_scale.dims->data[3];
+          const int32_t perm_scale[] = {1, 0, 3};
+          TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+              subgraph, 3, perm_scale, weight_scale_val, &w.scale_id, 0));
+        } else {
+          const int32_t perm_2d[] = {1, 0};
+          TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_transpose(
+              subgraph, 2, perm_2d, weight_scale_val, &w.scale_id, 0));
+        }
       } else {
         MatMulWeightQuantization weight_quant;
         TF_LITE_ENSURE_STATUS(GetMatMulWeightQuantization(
@@ -696,15 +892,74 @@ TfLiteStatus DefineMoeNode(TfLiteContext* context, ynn_subgraph_t subgraph,
   TF_LITE_ENSURE_STATUS(
       define_ragged_dot(a, a_zp, a_scale, weights[kGate], &gate));
 
+  const flexbuffers::Map attr_map = GetFlexBufferMap(node);
+  if (node.builtin_code == kTfLiteBuiltinCustom) {
+    TF_LITE_ENSURE(context, !attr_map["num_active_experts"].IsNull());
+    dispatch.fixed_top_k = attr_map["num_active_experts"].AsInt32();
+  }
+
+  MoeActivation activation = MoeActivation::kGeluTanh;
+  TF_LITE_ENSURE(
+      context,
+      ParseMoeActivation(attr_map, node.builtin_code == kTfLiteBuiltinCustom,
+                         &activation));
+  MoeSoftcaps softcaps;
+  TF_LITE_ENSURE(context, ParseMoeSoftcaps(attr_map, activation, &softcaps));
+
+  auto apply_softcap = [&](uint32_t x_id, float cap,
+                           uint32_t* out_id) -> TfLiteStatus {
+    uint32_t inv_cap_id = YNN_INVALID_VALUE_ID;
+    TF_LITE_ENSURE_STATUS(DefineScalarConstant(context, subgraph, ynn_type_fp32,
+                                               1.0 / cap, &inv_cap_id));
+    uint32_t scaled_id = YNN_INVALID_VALUE_ID;
+    TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(
+        subgraph, ynn_binary_multiply, x_id, inv_cap_id, &scaled_id, 0));
+    uint32_t tanh_id = YNN_INVALID_VALUE_ID;
+    TF_LITE_ENSURE_YNN_STATUS(
+        ynn_define_unary(subgraph, ynn_unary_tanh, scaled_id, &tanh_id, 0));
+    uint32_t cap_id = YNN_INVALID_VALUE_ID;
+    TF_LITE_ENSURE_STATUS(
+        DefineScalarConstant(context, subgraph, ynn_type_fp32, cap, &cap_id));
+    TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(subgraph, ynn_binary_multiply,
+                                                tanh_id, cap_id, out_id, 0));
+    return kTfLiteOk;
+  };
+
   uint32_t act_gate = YNN_INVALID_VALUE_ID;
-  TF_LITE_ENSURE_YNN_STATUS(ynn::define_approx_gelu(subgraph, gate, act_gate));
+  switch (activation) {
+    case MoeActivation::kGeluTanh:
+      TF_LITE_ENSURE_YNN_STATUS(
+          ynn::define_approx_gelu(subgraph, gate, act_gate));
+      break;
+    case MoeActivation::kGelu:
+      TF_LITE_ENSURE_YNN_STATUS(ynn::define_gelu(subgraph, gate, act_gate));
+      break;
+    case MoeActivation::kSilu: {
+      uint32_t sig_gate = YNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_YNN_STATUS(
+          ynn_define_unary(subgraph, ynn_unary_sigmoid, gate, &sig_gate, 0));
+      uint32_t gate_val = gate;
+      if (softcaps.gate > 0.0f) {
+        gate_val = YNN_INVALID_VALUE_ID;
+        TF_LITE_ENSURE_STATUS(apply_softcap(gate, softcaps.gate, &gate_val));
+      }
+      TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(
+          subgraph, ynn_binary_multiply, gate_val, sig_gate, &act_gate, 0));
+      break;
+    }
+  }
 
   uint32_t up = YNN_INVALID_VALUE_ID;
   TF_LITE_ENSURE_STATUS(define_ragged_dot(a, a_zp, a_scale, weights[kUp], &up));
+  uint32_t up_val = up;
+  if (softcaps.up > 0.0f) {
+    up_val = YNN_INVALID_VALUE_ID;
+    TF_LITE_ENSURE_STATUS(apply_softcap(up, softcaps.up, &up_val));
+  }
 
   uint32_t mid = YNN_INVALID_VALUE_ID;
-  TF_LITE_ENSURE_YNN_STATUS(
-      ynn_define_binary(subgraph, ynn_binary_multiply, act_gate, up, &mid, 0));
+  TF_LITE_ENSURE_YNN_STATUS(ynn_define_binary(subgraph, ynn_binary_multiply,
+                                              act_gate, up_val, &mid, 0));
 
   uint32_t mid_in = mid;
   uint32_t mid_zp = YNN_INVALID_VALUE_ID;
