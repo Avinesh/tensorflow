@@ -74,13 +74,25 @@ namespace mlir::TFL {
 namespace {
 
 // Adds the keys of the resource blobs `module` references to `keys`, including
-// resources nested in array or dictionary attributes (e.g. composite
-// attributes).
+// resources nested in attributes or types (e.g. composite attributes and
+// quantized element types via MLIR's sub-element walker).
 void CollectResourceKeys(mlir::ModuleOp module, llvm::StringSet<>& keys) {
+  mlir::AttrTypeWalker walker;
+  walker.addWalk([&](mlir::DenseResourceElementsAttr res) {
+    keys.insert(res.getRawHandle().getKey());
+  });
   module.walk([&](mlir::Operation* op) {
-    op->getAttrDictionary().walk([&](mlir::DenseResourceElementsAttr attr) {
-      keys.insert(attr.getRawHandle().getKey());
-    });
+    walker.walk(op->getAttrDictionary());
+    for (mlir::Type t : op->getResultTypes()) {
+      walker.walk(t);
+    }
+    for (mlir::Region& r : op->getRegions()) {
+      for (mlir::Block& b : r) {
+        for (mlir::Type t : b.getArgumentTypes()) {
+          walker.walk(t);
+        }
+      }
+    }
   });
 }
 

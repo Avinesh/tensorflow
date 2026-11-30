@@ -1197,11 +1197,52 @@ void LowerQuantAnnotationsPass::runOnOperation() {
     }
   };
 
+  class RewriteBlockwiseDequantizeCustomCallOp
+      : public OpRewritePattern<stablehlo::CustomCallOp> {
+    using OpRewritePattern<stablehlo::CustomCallOp>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(stablehlo::CustomCallOp op,
+                                  PatternRewriter& rewriter) const final {
+      if (op.getCallTargetName() != "quant.blockwise_dequantize") {
+        return failure();
+      }
+      if ((op.getNumOperands() != 2 && op.getNumOperands() != 3) ||
+          op.getNumResults() != 1) {
+        return failure();
+      }
+      auto block_shape = op->getAttrOfType<ArrayAttr>("block_shape");
+      if (!block_shape) {
+        if (auto dense_shape =
+                op->getAttrOfType<DenseI64ArrayAttr>("block_shape")) {
+          block_shape = rewriter.getI64ArrayAttr(dense_shape.asArrayRef());
+        } else {
+          return failure();
+        }
+      }
+      auto symmetric = op->getAttrOfType<BoolAttr>("symmetric");
+      Value zero_points =
+          op.getNumOperands() == 3
+              ? op.getOperand(2)
+              : rewriter
+                    .create<TFL::NoValueOp>(op.getLoc(), rewriter.getNoneType(),
+                                            rewriter.getUnitAttr())
+                    .getResult();
+      auto bw_deq = rewriter.create<TFL::BlockwiseDequantizeOp>(
+          op.getLoc(), op.getType(0), op.getOperand(0), op.getOperand(1),
+          zero_points, block_shape,
+          symmetric ? symmetric
+                    : rewriter.getBoolAttr(op.getNumOperands() == 2));
+      rewriter.replaceOp(op, bw_deq.getOutput());
+      return success();
+    }
+  };
+
   RewritePatternSet patterns(&ctx);
   patterns.add<RewriteQuantizeCompositeOp, RewriteDequantizeCompositeOp,
                RewriteFakeQuantCompositeOp, RewriteQuantizeCustomCallOp,
-               RewriteDequantizeCustomCallOp, RewriteFakeQuantCustomCallOp>(
-      &ctx);
+               RewriteDequantizeCustomCallOp,
+               RewriteBlockwiseDequantizeCustomCallOp,
+               RewriteFakeQuantCustomCallOp>(&ctx);
 
   if (failed(
           applyPatternsGreedily(module, std::move(patterns), greedy_config))) {
