@@ -3286,6 +3286,7 @@ class Subgraph {
 #endif
     switch (registration->builtin_code) {
       case kTfLiteBuiltinAbs:
+      case kTfLiteBuiltinCast:
       case kTfLiteBuiltinCeil:
       case kTfLiteBuiltinCos:
       case kTfLiteBuiltinDequantize:
@@ -3310,7 +3311,8 @@ class Subgraph {
       case kTfLiteBuiltinTanh:
         return VisitUnaryNode(subgraph, delegate, logging_context, node_index,
                               node, (BuiltinOperator)registration->builtin_code,
-                              context->tensors, input_output_tensors);
+                              context->tensors, quasi_static_tensors,
+                              input_output_tensors);
 
       case kTfLiteBuiltinAdd:
       case kTfLiteBuiltinDiv:
@@ -4708,6 +4710,7 @@ class Subgraph {
       xnn_subgraph_t subgraph, const Delegate& delegate,
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       tflite::BuiltinOperator op_type, const TfLiteTensor* tensors,
+      const std::unordered_set<int>& quasi_static_tensors,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
     // Get the input and output tensors.
     TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(logging_context, node, 1, 1,
@@ -4746,6 +4749,31 @@ class Subgraph {
         TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
             logging_context, output_tensor, output_id, node_index));
         break;
+      case BuiltinOperator_CAST: {
+        // Reject constant inputs to preserve TFLite constant caching and avoid
+        // PACK_TO_FP16 mismatches under FORCE_FP16.
+        if (input_tensor.allocation_type == kTfLiteMmapRo ||
+            input_tensor.allocation_type == kTfLitePersistentRo ||
+            quasi_static_tensors.count(input_id) != 0) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "constant input tensor %d is not delegated in CAST node #%d",
+              input_id, node_index);
+          return kTfLiteError;
+        }
+        // Only delegate dynamic FP16/FP32 float casts: XNNPACK float->int
+        // rounds while TFLite truncates, and XNNPACK qint8/quint8 convert
+        // applies scale/zero_point while TFLite CAST does not.
+        TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+            logging_context, input_tensor, input_id, node_index));
+        TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+            logging_context, output_tensor, output_id, node_index));
+        TF_LITE_ENSURE_STATUS(
+            CheckTensorShape(logging_context, output_tensor, /*min_num_dims=*/0,
+                             /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, output_id,
+                             op_type, node_index));
+        break;
+      }
       case BuiltinOperator_DEQUANTIZE:
         TF_LITE_ENSURE_STATUS(CheckTensorQInt8OrQUInt8Type(
             delegate, logging_context, input_tensor, input_id, node_index));
@@ -4879,6 +4907,7 @@ class Subgraph {
         case BuiltinOperator_COS:
           unary_op_type = xnn_unary_cosine;
           break;
+        case BuiltinOperator_CAST:
         case BuiltinOperator_DEQUANTIZE:
         case BuiltinOperator_QUANTIZE:
           unary_op_type = xnn_unary_convert;
@@ -8565,6 +8594,147 @@ const TfLiteRegistration kSubgraphRegistration = {
     /*.version=*/2,
 };
 
+void CollectNodeCalleeSubgraphs(const TfLiteNode& node,
+                                const TfLiteRegistration& reg,
+                                std::vector<int>& callees) {
+  if (node.builtin_data == nullptr) {
+    return;
+  }
+  switch (reg.builtin_code) {
+    case kTfLiteBuiltinStablehloComposite: {
+      const auto* params =
+          static_cast<const TfLiteStablehloCompositeParams*>(node.builtin_data);
+      callees.push_back(params->subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinWhile: {
+      const auto* params =
+          static_cast<const TfLiteWhileParams*>(node.builtin_data);
+      callees.push_back(params->cond_subgraph_index);
+      callees.push_back(params->body_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinIf: {
+      const auto* params =
+          static_cast<const TfLiteIfParams*>(node.builtin_data);
+      callees.push_back(params->then_subgraph_index);
+      callees.push_back(params->else_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinCallOnce: {
+      const auto* params =
+          static_cast<const TfLiteCallOnceParams*>(node.builtin_data);
+      callees.push_back(params->init_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinStablehloCase: {
+      const auto* params =
+          static_cast<const TfLiteStablehloCaseParams*>(node.builtin_data);
+      const uint32_t num_branches =
+          std::min<uint32_t>(params->num_branches,
+                             TFLITE_STABLEHLO_CASE_PARAMS_MAX_BRANCHES_COUNT);
+      for (uint32_t i = 0; i < num_branches; ++i) {
+        callees.push_back(params->branch_subgraph_indices[i]);
+      }
+      break;
+    }
+    case kTfLiteBuiltinStablehloReduceWindow: {
+      const auto* params =
+          static_cast<const TfLiteStablehloReduceWindowParams*>(
+              node.builtin_data);
+      callees.push_back(params->body_subgraph_index);
+      break;
+    }
+    case kTfLiteBuiltinStablehloScatter: {
+      const auto* params =
+          static_cast<const TfLiteStablehloScatterParams*>(node.builtin_data);
+      callees.push_back(params->update_computation_subgraph_index);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void MarkDeadCompositeSubgraphsSkippable(TfLiteContext* context,
+                                         const std::vector<int>& dead_roots) {
+  if (dead_roots.empty() || context == nullptr || context->impl_ == nullptr) {
+    return;
+  }
+  auto* this_subgraph = reinterpret_cast<tflite::Subgraph*>(context->impl_);
+  const auto* subgraphs = this_subgraph->GetSubgraphs();
+  if (subgraphs == nullptr || subgraphs->size() <= 1) {
+    return;
+  }
+  const size_t num_subgraphs = subgraphs->size();
+  const int this_idx = this_subgraph->GetSubgraphIndex();
+
+  auto collect_subgraph_callees = [&](int sg_idx, bool prefer_pre_delegation,
+                                      std::vector<int>& worklist) {
+    const tflite::Subgraph* sg = (*subgraphs)[sg_idx].get();
+    if (sg == nullptr) {
+      return;
+    }
+    const auto& plan =
+        (prefer_pre_delegation && !sg->pre_delegation_execution_plan().empty())
+            ? sg->pre_delegation_execution_plan()
+            : sg->execution_plan();
+    for (int node_index : plan) {
+      const auto* node_and_reg = sg->node_and_registration(node_index);
+      if (node_and_reg == nullptr) {
+        continue;
+      }
+      CollectNodeCalleeSubgraphs(node_and_reg->first, node_and_reg->second,
+                                 worklist);
+    }
+  };
+
+  std::vector<bool> candidates(num_subgraphs, false);
+  std::vector<int> worklist = dead_roots;
+  while (!worklist.empty()) {
+    const int idx = worklist.back();
+    worklist.pop_back();
+    if (idx <= 0 || idx == this_idx ||
+        static_cast<size_t>(idx) >= num_subgraphs || candidates[idx]) {
+      continue;
+    }
+    candidates[idx] = true;
+    collect_subgraph_callees(idx, /*prefer_pre_delegation=*/true, worklist);
+  }
+
+  // Keep any candidate subgraph still referenced by a non-candidate active
+  // subgraph (for example, a shared decomposition subgraph whose other caller
+  // was not delegated).
+  std::vector<bool> live(num_subgraphs, false);
+  for (size_t i = 0; i < num_subgraphs; ++i) {
+    if (candidates[i] || (*subgraphs)[i] == nullptr ||
+        (*subgraphs)[i]->IsDelegationSkippable()) {
+      continue;
+    }
+    collect_subgraph_callees(static_cast<int>(i),
+                             /*prefer_pre_delegation=*/false, worklist);
+  }
+  while (!worklist.empty()) {
+    const int idx = worklist.back();
+    worklist.pop_back();
+    if (idx <= 0 || static_cast<size_t>(idx) >= num_subgraphs || live[idx]) {
+      continue;
+    }
+    live[idx] = true;
+    if (candidates[idx]) {
+      collect_subgraph_callees(idx, /*prefer_pre_delegation=*/false, worklist);
+    }
+  }
+
+  for (size_t i = 1; i < num_subgraphs; ++i) {
+    if (candidates[i] && !live[i] && (*subgraphs)[i] != nullptr &&
+        !(*subgraphs)[i]->IsDelegationSkippable()) {
+      (void)this_subgraph->MarkSubgraphAsDelegationSkippable(
+          static_cast<int>(i));
+    }
+  }
+}
+
 TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
   auto& xnnpack_delegate =
       *static_cast<::tflite::xnnpack::Delegate*>(delegate->data_);
@@ -8585,10 +8755,36 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
     xnnpack_delegate.weight_cache_provider().ReleaseStagingBuffer();
   });
 
+  auto collect_composite_subgraph = [&](int node_index,
+                                        std::vector<int>& roots) {
+    TfLiteNode* node = nullptr;
+    TfLiteRegistration* registration = nullptr;
+    if (context->GetNodeAndRegistration(context, node_index, &node,
+                                        &registration) == kTfLiteOk &&
+        node != nullptr && registration != nullptr &&
+        registration->builtin_code == kTfLiteBuiltinStablehloComposite &&
+        node->builtin_data != nullptr) {
+      const auto* params = static_cast<const TfLiteStablehloCompositeParams*>(
+          node->builtin_data);
+      if (params->subgraph_index > 0) {
+        roots.push_back(params->subgraph_index);
+      }
+    }
+  };
+
+  std::vector<int> replaced_composite_roots;
   TfLiteStatus status = kTfLiteOk;
   if (ops_to_replace->size != 0) {
+    std::vector<int> batch_roots;
+    for (int i = 0; i < ops_to_replace->size; ++i) {
+      collect_composite_subgraph(ops_to_replace->data[i], batch_roots);
+    }
     status = context->ReplaceNodeSubsetsWithDelegateKernels(
         context, kSubgraphRegistration, ops_to_replace.get(), delegate);
+    if (status == kTfLiteOk) {
+      replaced_composite_roots.insert(replaced_composite_roots.end(),
+                                      batch_roots.begin(), batch_roots.end());
+    }
   }
   if (status != kTfLiteOk) {
     return status;
@@ -8596,6 +8792,8 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
 
   if (moe_ops_to_replace != nullptr) {
     for (int i = 0; i < moe_ops_to_replace->size; ++i) {
+      std::vector<int> singleton_roots;
+      collect_composite_subgraph(moe_ops_to_replace->data[i], singleton_roots);
       TfLiteIntArray* singleton_moe_op = TfLiteIntArrayCreate(1);
       singleton_moe_op->size = 1;
       singleton_moe_op->data[0] = moe_ops_to_replace->data[i];
@@ -8605,7 +8803,13 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context, TfLiteDelegate* delegate) {
       if (status != kTfLiteOk) {
         break;
       }
+      replaced_composite_roots.insert(replaced_composite_roots.end(),
+                                      singleton_roots.begin(),
+                                      singleton_roots.end());
     }
+  }
+  if (status == kTfLiteOk) {
+    MarkDeadCompositeSubgraphsSkippable(context, replaced_composite_roots);
   }
   return status;
 }
